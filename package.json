@@ -1,0 +1,31 @@
+{
+  "dependencies": {
+    "express": "^4.21.2",
+    "phaser": "^3.87.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "socket.io": "^4.8.1",
+    "socket.io-client": "^4.8.1"
+  },
+  "description": "BATTLE ARENA - a real-time 4-fighter multiplayer browser game with a Telugu-speaking Baba narrator.",
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.0",
+    "cross-env": "^7.0.3",
+    "vite": "^6.0.7"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "name": "battle-arena",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/decode-voice.mjs && vite build",
+    "dev": "concurrently -n server,client -c yellow,cyan \"cross-env PORT=3001 node server/index.js\" \"vite --host 0.0.0.0 --port 5173\"",
+    "start": "node server/index.js",
+    "test": "node tests/integration.mjs",
+    "predev": "node scripts/decode-voice.mjs"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}

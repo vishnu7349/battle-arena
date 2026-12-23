@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.env
+*.log
+.DS_Store
+
+# Voice MP3s are generated from .mp3.b64 at build time
+public/voice/*.mp3
