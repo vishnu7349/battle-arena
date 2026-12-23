@@ -1,214 +1,112 @@
-// Automated end-to-end test: boots the real server in test mode and plays
-// a scripted match with two real Socket.IO clients.
-// Run `npm run build` first for the page-serving check, then `npm test`.
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import { io } from 'socket.io-client';
+import { CHARACTERS, BABA_CHARACTER, LINES, VOICE_CLIPS } from '../shared/game.js';
 
-const PORT = 3457;
-const BASE = `http://localhost:${PORT}`;
-let failures = 0;
+const PORT=3457, BASE=`http://localhost:${PORT}`;
+let failures=0;
+const check=(label,ok)=>{console.log(`${ok?'  ✅':'  ❌'} ${label}`);if(!ok)failures++;};
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function waitFor(label,fn,timeout=8000){const start=Date.now();while(Date.now()-start<timeout){const v=fn();if(v)return v;await sleep(50);}throw new Error(`Timed out: ${label}`);}
+const emitAck=(socket,event,payload={})=>new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(new Error(`No ack ${event}`)),5000);socket.emit(event,payload,res=>{clearTimeout(t);resolve(res);});});
+const connect=async()=>{const s=io(BASE,{transports:['websocket']});await new Promise(r=>s.on('connect',r));return s;};
 
-function check(label, condition) {
-  if (condition) {
-    console.log(`  ✅ ${label}`);
-  } else {
-    failures += 1;
-    console.error(`  ❌ ${label}`);
-  }
-}
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function waitFor(label, fn, timeoutMs = 8000) {
-  const start = Date.now();
-  while (Date.now() - start < timeoutMs) {
-    const value = await fn();
-    if (value) return value;
-    await sleep(60);
-  }
-  throw new Error(`Timed out waiting for: ${label}`);
-}
-
-function emitAck(socket, event, payload) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`No ack for ${event}`)), 5000);
-    socket.emit(event, payload, (res) => { clearTimeout(timer); resolve(res); });
-  });
-}
-
-const server = spawn('node', ['server/index.js'], {
-  env: { ...process.env, PORT: String(PORT), NODE_ENV: 'test' },
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-server.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
-
-try {
+const server=spawn('node',['server/index.js'],{env:{...process.env,PORT:String(PORT),NODE_ENV:'test'},stdio:['ignore','pipe','pipe']});
+server.stderr.on('data',d=>process.stderr.write(`[server] ${d}`));
+try{
   console.log('⚔️  BATTLE ARENA integration test');
+  for(let i=0;i<60;i++){try{if((await fetch(`${BASE}/health`)).ok)break;}catch{}await sleep(200);}
+  const health=await(await fetch(`${BASE}/health`)).json();
+  check('GET /health returns ok',health.ok===true);
+  const html=await(await fetch(`${BASE}/`)).text();
+  check('GET / serves BATTLE ARENA with Baloo fonts',html.includes('BATTLE ARENA')&&html.includes('Baloo'));
+  check('exact fighter stats',JSON.stringify(CHARACTERS.map(c=>[c.hp,c.speed,c.damage,c.reach]))===JSON.stringify([[120,215,13,78],[95,265,10,70],[165,175,17,72],[105,230,11,105]]));
+  check('exact Baba stats',BABA_CHARACTER.hp===155&&BABA_CHARACTER.speed===228&&BABA_CHARACTER.damage===14&&BABA_CHARACTER.reach===86);
+  check('27 dialogue clips defined',VOICE_CLIPS.length===27&&Object.values(LINES).flat().length===27);
+  check('all 27 MP3 + b64 files exist',VOICE_CLIPS.every(id=>fs.statSync(new URL(`../public/voice/${id}.mp3`,import.meta.url)).size>10000&&fs.existsSync(new URL(`../public/voice/${id}.mp3.b64`,import.meta.url))));
 
-  await waitFor('server health', async () => {
-    try { return (await fetch(`${BASE}/health`)).ok; } catch { return false; }
-  }).catch(async () => {
-    // waitFor polls a sync fn; do a simple retry loop instead.
-    for (let i = 0; i < 60; i += 1) {
-      try { if ((await fetch(`${BASE}/health`)).ok) return; } catch { /* retry */ }
-      await sleep(200);
-    }
-    throw new Error('Server never became healthy');
-  });
-  const health = await (await fetch(`${BASE}/health`)).json();
-  check('GET /health returns ok', health.ok === true);
-
-  const page = await fetch(`${BASE}/`);
-  const html = await page.text();
-  check('GET / serves the game page', page.ok && html.includes('BATTLE ARENA'));
-
-  const a = io(BASE, { transports: ['websocket'] });
-  const b = io(BASE, { transports: ['websocket'] });
-  const stateA = { room: null, game: null, started: 0 };
-  a.on('roomUpdate', (r) => { stateA.room = r; });
-  a.on('gameState', (g) => { stateA.game = g; });
-  a.on('gameStarted', () => { stateA.started += 1; });
-  await Promise.all([
-    new Promise((r) => a.on('connect', r)),
-    new Promise((r) => b.on('connect', r)),
-  ]);
-  check('two clients connect via Socket.IO', a.connected && b.connected);
-
-  const created = await emitAck(a, 'createRoom', { name: 'Alice', characterId: 'veerudu' });
-  check('create room returns a private code', created.ok && /^[A-Z0-9]{6}$/.test(created.code));
-
-  const badJoin = await emitAck(b, 'joinRoom', { code: 'ZZZZZZ', name: 'Bob', characterId: 'meena' });
-  check('joining a wrong code is rejected', badJoin.ok === false);
-
-  const joined = await emitAck(b, 'joinRoom', { code: created.code, name: 'Bob', characterId: 'kittu' });
-  check('second client joins via room code (invite flow)', joined.ok === true);
-  await waitFor('room with 2 humans', () => stateA.room?.players.length === 2);
-  check('lobby shows both humans', stateA.room.players.length === 2);
-
-  b.emit('selectCharacter', { characterId: 'meena' });
-  await waitFor('character change', () =>
-    stateA.room?.players.find((p) => p.name === 'Bob')?.characterId === 'meena');
-  check('character selection syncs to the room', true);
-
-  a.emit('startGame');
-  await waitFor('game state', () => stateA.game?.fighters?.length === 4);
-  check('battle starts with exactly 4 fighters', stateA.game.fighters.length === 4);
-  check('empty slots are filled by labelled bots',
-    stateA.game.fighters.filter((f) => f.isBot).length === 2
-    && stateA.game.fighters.filter((f) => f.isBot).every((f) => f.name.startsWith('Bot')));
-  check('all fighters start at full health',
-    stateA.game.fighters.every((f) => f.hp === f.maxHp && f.alive));
-
+  const a=await connect(),b=await connect();
+  const A={room:null,lines:[]};a.on('roomUpdate',r=>A.room=r);a.on('babaLine',l=>A.lines.push(l));
+  const created=await emitAck(a,'createRoom',{name:'Vishnu',characterId:'veerudu',mode:'friends'});
+  check('create room returns 6-char code from original charset',created.ok&&/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/.test(created.code));
+  const bad=await emitAck(b,'joinRoom',{code:'ZZZZZZ',name:'Bob',characterId:'meena'});
+  check('bad code exact error',bad.ok===false&&bad.error==='That room code was not found. Check the code and try again.');
+  const joined=await emitAck(b,'joinRoom',{code:created.code,name:'Bob',characterId:'kittu'});
+  check('friend joins by code',joined.ok);
+  await waitFor('2 humans',()=>A.room?.players.length===2);
+  check('welcome/join dialogue events carry exact clips',A.lines.some(l=>['welcome0','welcome1'].includes(l.clip))&&A.lines.some(l=>['join0','join1'].includes(l.clip)));
+  b.emit('selectCharacter',{characterId:'meena'});
+  await waitFor('character sync',()=>A.room.players.find(p=>p.name==='Bob')?.characterId==='meena');
+  check('lobby fighter change syncs',true);
+  const started=await emitAck(a,'startGame',{});
+  check('host starts battle',started.ok);
+  await waitFor('countdown fighters',()=>A.room?.state==='countdown'&&A.room.fighters.length===4);
+  check('bots fill in original order',JSON.stringify(A.room.fighters.slice(2).map(f=>[f.name,f.characterId]))===JSON.stringify([['Bot Raju','meena'],['Bot Seenu','kittu']]));
+  check('spawn at 62% radius and energy 40',A.room.fighters.every(f=>Math.abs(Math.hypot(f.x,f.y)-330*.62)<1&&f.energy===40));
+  check('start dialogue clip fired',A.lines.some(l=>['start0','start1'].includes(l.clip)));
+  const late=await connect();
+  const lateJoin=await emitAck(late,'joinRoom',{code:created.code,name:'Late',characterId:'nila'});
+  check('join during battle exact error',lateJoin.error==='That battle is already running. Ask the host for a rematch invite, or create your own room.');
+  late.disconnect();
   a.emit('test:skipCountdown');
-  await waitFor('playing state', () => stateA.game?.state === 'playing');
-  check('countdown transitions to playing', true);
+  await waitFor('playing',()=>A.room?.state==='playing');
+  const me=()=>A.room.fighters.find(f=>f.name==='Vishnu');
+  const bob=()=>A.room.fighters.find(f=>f.name==='Bob');
+  const bots=()=>A.room.fighters.filter(f=>f.isBot);
+  a.emit('test:teleport',{fighterId:me().id,x:-100,y:0});
+  a.emit('test:teleport',{fighterId:bob().id,x:200,y:0});
+  bots().forEach((bot,i)=>a.emit('test:teleport',{fighterId:bot.id,x:0,y:i?220:-220}));
+  await sleep(200);const startX=me().x;
+  a.emit('input',{dx:1,dy:0,attack:false,special:false});await sleep(600);
+  a.emit('input',{dx:0,dy:0,attack:false,special:false});
+  check('movement input moves fighter',me().x>startX+60);
+  a.emit('test:teleport',{fighterId:me().id,x:0,y:0});
+  a.emit('test:teleport',{fighterId:bob().id,x:52,y:0});
+  bots().forEach((bot,i)=>a.emit('test:teleport',{fighterId:bot.id,x:0,y:i?230:-230}));
+  await sleep(150);const hpBefore=bob().hp;
+  a.emit('input',{dx:0,dy:0,attack:true,special:false});
+  await waitFor('attack damage',()=>bob().hp<hpBefore,3000);
+  a.emit('input',{dx:0,dy:0,attack:false,special:false});
+  check('human swing deals Veerudu 13 damage',Math.abs((hpBefore-bob().hp)-13)<.2);
+  for(const f of A.room.fighters)if(f.name!=='Vishnu')a.emit('test:setHp',{fighterId:f.id,hp:1});
+  a.emit('test:setEnergy',{fighterId:me().id,energy:100});
+  const others=A.room.fighters.filter(f=>f.name!=='Vishnu');
+  [[52,0],[-52,0],[0,52]].forEach(([x,y],i)=>a.emit('test:teleport',{fighterId:others[i].id,x,y}));
+  a.emit('test:teleport',{fighterId:me().id,x:0,y:0});await sleep(150);
+  a.emit('input',{dx:0,dy:0,attack:false,special:true});
+  await waitFor('finished',()=>A.room?.state==='finished',5000);
+  a.emit('input',{dx:0,dy:0,attack:false,special:false});
+  check('special finishes match and winner tracked',A.room.winnerId===me().id&&me().kills>=3);
+  check('ko/win dialogue clips fired',A.lines.some(l=>['ko0','ko1'].includes(l.clip))&&A.lines.some(l=>['win0','win1'].includes(l.clip)));
+  a.emit('rematchVote',{});await sleep(250);
+  check('rematch waits for all humans',A.room.state==='finished'&&A.room.rematchVotes.length===1);
+  b.emit('rematchVote',{});
+  await waitFor('rematch countdown',()=>A.room?.state==='countdown'&&A.room.round===2);
+  check('all-human rematch starts round 2 with rematch line',A.lines.some(l=>l.clip==='rematch0'));
+  a.disconnect();b.disconnect();
 
-  const alice = () => stateA.game.fighters.find((f) => f.name === 'Alice');
-  const bob = () => stateA.game.fighters.find((f) => f.name === 'Bob');
-  const bots = () => stateA.game.fighters.filter((f) => f.isBot);
-
-  // Movement: park everyone else far away, then drive Alice right.
-  a.emit('test:teleport', { fighterId: alice().id, x: 380, y: 300 });
-  a.emit('test:teleport', { fighterId: bob().id, x: 740, y: 300 });
-  bots().forEach((bot, i) => a.emit('test:teleport', { fighterId: bot.id, x: 230, y: 180 + i * 240 }));
-  await sleep(250);
-  const startX = alice().x;
-  a.emit('input', { dx: 1, dy: 0 });
-  await sleep(650);
-  a.emit('input', { dx: 0, dy: 0 });
-  check(`movement input moves the fighter (x ${startX} -> ${alice().x})`, alice().x > startX + 40);
-
-  // Attack: place Bob directly in front of Alice (she faces right) and hit him.
-  a.emit('test:teleport', { fighterId: alice().id, x: 480, y: 300 });
-  a.emit('test:teleport', { fighterId: bob().id, x: 532, y: 300 });
-  bots().forEach((bot, i) => a.emit('test:teleport', { fighterId: bot.id, x: 230, y: 180 + i * 240 }));
-  a.emit('input', { dx: 1, dy: 0 });
-  await sleep(120);
-  a.emit('input', { dx: 0, dy: 0 });
-  const bobHpBefore = bob().hp;
-  a.emit('attack');
-  await waitFor('Bob takes damage', () => bob().hp < bobHpBefore, 3000);
-  check(`attack deals server-authoritative damage (Bob HP ${bobHpBefore} -> ${bob().hp})`,
-    bob().hp < bobHpBefore);
-
-  // Winner: weaken everyone else, cluster them, and finish with a special.
-  for (const f of stateA.game.fighters) {
-    if (f.name !== 'Alice') a.emit('test:setHp', { fighterId: f.id, hp: 1 });
-  }
-  a.emit('test:teleport', { fighterId: alice().id, x: 480, y: 300 });
-  const others = stateA.game.fighters.filter((f) => f.name !== 'Alice');
-  const spots = [[524, 300], [436, 300], [480, 344]];
-  others.forEach((f, i) => a.emit('test:teleport', { fighterId: f.id, x: spots[i][0], y: spots[i][1] }));
-  await sleep(200);
-  a.emit('special');
-  await waitFor('finished state', () => stateA.game?.state === 'finished', 5000);
-  check('last fighter standing is announced as winner',
-    stateA.game.winnerId === alice().id && alice().alive);
-
-  // Rematch: both humans vote, a fresh battle must start at full health.
-  const startedBefore = stateA.started;
-  a.emit('rematchVote', {});
-  b.emit('rematchVote', {});
-  await waitFor('rematch started', () => stateA.started > startedBefore, 5000);
-  a.emit('test:skipCountdown');
-  await waitFor('rematch playing', () =>
-    stateA.game?.state === 'playing' && stateA.game.fighters.every((f) => f.alive && f.hp === f.maxHp));
-  check('rematch resets all 4 fighters to full health and plays again',
-    stateA.game.fighters.length === 4);
-
-  // Play with Baba: Baba takes a slot, a friend joins the Baba room, Baba fights.
-  const c = io(BASE, { transports: ['websocket'] });
-  const d = io(BASE, { transports: ['websocket'] });
-  const stateC = { room: null, game: null, narrator: [] };
-  c.on('roomUpdate', (r) => { stateC.room = r; });
-  c.on('gameState', (g) => { stateC.game = g; });
-  c.on('narrator', (n) => stateC.narrator.push(n.type));
-  await Promise.all([
-    new Promise((r) => c.on('connect', r)),
-    new Promise((r) => d.on('connect', r)),
-  ]);
-  const babaRoom = await emitAck(c, 'createRoom', { name: 'Chotu', characterId: 'veerudu', mode: 'baba' });
-  check('Play with Baba room created in baba mode', babaRoom.ok && babaRoom.mode === 'baba');
-  const friendJoined = await emitAck(d, 'joinRoom', { code: babaRoom.code, name: 'Friend', characterId: 'meena' });
-  check('friend joins the Baba room by code', friendJoined.ok && friendJoined.mode === 'baba');
-  await waitFor('baba lobby with 2 humans', () => stateC.room?.players.length === 2 && stateC.room?.mode === 'baba');
-  c.emit('startGame');
-  await waitFor('baba battle state', () => stateC.game?.fighters?.length === 4);
-  const babaFighter = () => stateC.game.fighters.find((f) => f.isBaba);
-  check('Baba himself is in the ring (4 fighters total)',
-    Boolean(babaFighter()) && babaFighter().characterId === 'baba'
-    && stateC.game.fighters.filter((f) => !f.isBot).length === 2);
-  check('Baba start line announced', stateC.narrator.includes('babaStart'));
-  c.emit('test:skipCountdown');
-  await waitFor('baba battle playing', () => stateC.game?.state === 'playing');
-  const chotu = () => stateC.game.fighters.find((f) => f.name === 'Chotu');
-  // Park everyone else away, put Chotu in Baba's reach: Baba hunts humans first.
-  for (const f of stateC.game.fighters) {
-    if (f.name === 'Friend' || (f.isBot && !f.isBaba)) {
-      c.emit('test:teleport', { fighterId: f.id, x: 240, y: 170 });
-    }
-  }
-  c.emit('test:teleport', { fighterId: babaFighter().id, x: 480, y: 300 });
-  c.emit('test:teleport', { fighterId: chotu().id, x: 528, y: 300 });
-  const chotuHpBefore = chotu().hp;
-  await waitFor('Baba damages the player', () => chotu().hp < chotuHpBefore, 6000);
-  check(`Baba fights and deals damage (Chotu HP ${chotuHpBefore} -> ${chotu().hp})`,
-    chotu().hp < chotuHpBefore);
-  c.disconnect();
-  d.disconnect();
-
-  a.disconnect();
-  b.disconnect();
-} catch (err) {
-  failures += 1;
-  console.error(`  ❌ ${err.message}`);
-} finally {
-  server.kill('SIGTERM');
-  await sleep(300);
-}
-
-if (failures > 0) {
-  console.error(`\n💥 ${failures} check(s) failed`);
-  process.exit(1);
-}
+  const c=await connect(),d=await connect();
+  const C={room:null,lines:[]};c.on('roomUpdate',r=>C.room=r);c.on('babaLine',l=>C.lines.push(l));
+  const babaRoom=await emitAck(c,'createRoom',{name:'Chotu',characterId:'veerudu',mode:'baba'});
+  check('Play with Baba room created',babaRoom.ok&&babaRoom.mode==='baba');
+  const friend=await emitAck(d,'joinRoom',{code:babaRoom.code,name:'Friend',characterId:'nila'});
+  check('friend can join Baba room',friend.ok);
+  await emitAck(c,'startGame',{});
+  await waitFor('baba countdown',()=>C.room?.fighters.length===4);
+  const baba=()=>C.room.fighters.find(f=>f.isBaba);
+  check('Baba is fourth fighter with exact HP',Boolean(baba())&&baba().hp===155&&baba().maxHp===155);
+  check('Baba-mode empty slot fills with Bot Raju first',JSON.stringify(C.room.fighters.filter(f=>f.isBot&&!f.isBaba).map(f=>f.name))===JSON.stringify(['Bot Raju']));
+  check('babaStart dialogue fired',C.lines.some(l=>l.clip==='babaStart0'));
+  c.emit('test:skipCountdown');await waitFor('baba playing',()=>C.room?.state==='playing');
+  const chotu=()=>C.room.fighters.find(f=>f.name==='Chotu');
+  for(const f of C.room.fighters)if(f.name==='Friend'||(f.isBot&&!f.isBaba))c.emit('test:teleport',{fighterId:f.id,x:-230,y:-180});
+  c.emit('test:teleport',{fighterId:baba().id,x:0,y:0});
+  c.emit('test:teleport',{fighterId:chotu().id,x:52,y:0});
+  const chotuHp=chotu().hp;
+  await waitFor('Baba damages human',()=>chotu().hp<chotuHp,6000);
+  check('Baba hunts and damages human first',chotu().hp<chotuHp);
+  c.disconnect();d.disconnect();
+}catch(err){failures++;console.error(`  ❌ ${err.stack||err.message}`);}
+finally{server.kill('SIGTERM');await sleep(300);}
+if(failures){console.error(`\n💥 ${failures} check(s) failed`);process.exit(1);}
 console.log('\n🏆 All integration checks passed');
-process.exit(0);

@@ -2,571 +2,296 @@ import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { Server } from 'socket.io';
-import { ARENA, CHARACTERS, BABA_CHARACTER, BOT_NAMES, characterById } from '../shared/characters.js';
+import { ARENA_RADIUS, BOTS, CHARACTERS, CODE_CHARS, IMPORTANT_LINES, LINES, characterById } from '../shared/game.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = process.env.PORT || 3001;
-const TEST_MODE = process.env.NODE_ENV === 'test';
-
-const app = express();
-app.get('/health', (_req, res) => res.json({ ok: true, game: 'BATTLE ARENA', rooms: rooms.size }));
-
-const distDir = path.join(__dirname, '..', 'dist');
-if (fs.existsSync(distDir)) {
+const __dirname=path.dirname(fileURLToPath(import.meta.url));
+const PORT=process.env.PORT||3001;
+const TEST_MODE=process.env.NODE_ENV==='test';
+const rooms=new Map();
+const app=express();
+app.get('/health',(_req,res)=>res.json({ok:true,game:'BATTLE ARENA',rooms:rooms.size}));
+const distDir=path.join(__dirname,'..','dist');
+if(fs.existsSync(distDir)){
   app.use(express.static(distDir));
-  app.get('*', (req, res, next) => {
-    if (req.path.startsWith('/socket.io')) return next();
-    res.sendFile(path.join(distDir, 'index.html'));
-  });
-} else {
-  app.get('/', (_req, res) =>
-    res.send('BATTLE ARENA server is running. Build the client with `npm run build`, or use `npm run dev`.'));
-}
+  app.get('*',(req,res,next)=>{ if(req.path.startsWith('/socket.io')) return next(); res.sendFile(path.join(distDir,'index.html')); });
+}else app.get('/',(_req,res)=>res.send('BATTLE ARENA server is running. Build the client with `npm run build`, or use `npm run dev`.'));
+const server=http.createServer(app);
+const io=new Server(server,{cors:{origin:'*'}});
 
-const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: '*' } });
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const cleanName=(raw)=>String(raw??'').replace(/[<>&"'`\\]/g,'').replace(/\s+/g,' ').trim().slice(0,16);
+const cleanCharacter=(id)=>CHARACTERS.some(c=>c.id===id)?id:CHARACTERS[0].id;
+const makeCode=()=>Array.from({length:6},()=>CODE_CHARS[Math.floor(Math.random()*CODE_CHARS.length)]).join('');
+let lineSeq=0, fxSeq=0;
 
-/* ------------------------------------------------------------------ utils */
-const CODE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-const makeCode = () =>
-  Array.from({ length: 6 }, () => CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)]).join('');
-
-const cleanName = (raw) => {
-  const name = String(raw ?? '').replace(/[<>&"'`\\]/g, '').replace(/\s+/g, ' ').trim().slice(0, 16);
-  return name || 'Fighter';
-};
-const cleanCharacter = (id) => (CHARACTERS.some((c) => c.id === id) ? id : CHARACTERS[0].id);
-const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-
-/* ------------------------------------------------------------------ rooms */
-const rooms = new Map(); // code -> room
-let nextId = 1;
-
-function lobbySnapshot(room) {
+function snapshot(room){
   return {
-    code: room.code,
-    mode: room.mode, // 'friends' | 'baba'
-    state: room.state,
-    hostId: room.hostId,
-    players: [...room.players.values()].map((p) => ({
-      id: p.id, name: p.name, characterId: p.characterId, ready: p.ready, host: p.id === room.hostId,
+    code:room.code, mode:room.mode, state:room.state, round:room.round,
+    hostId:room.hostId, humanCount:room.players.size,
+    players:[...room.players.values()].map(p=>({id:p.id,name:p.name,characterId:p.characterId,ready:p.ready,host:p.id===room.hostId,connected:p.connected})),
+    fighters:room.fighters.map(f=>({
+      id:f.id,name:f.name,characterId:f.characterId,isBot:f.isBot,isBaba:f.isBaba,
+      x:Math.round(f.x*10)/10,y:Math.round(f.y*10)/10,angle:f.angle,
+      hp:Math.max(0,Math.round(f.hp*10)/10),maxHp:f.maxHp,energy:Math.round(f.energy),
+      alive:f.alive,kills:f.kills,swingAt:f.swingAt,hitAt:f.hitAt,specialAt:f.specialAt,
     })),
-    rematchVotes: room.rematchVotes.size,
-    humanCount: room.players.size,
+    ringRadius:Math.round(room.ringRadius), elapsed:room.elapsed,
+    countdownMs:room.state==='countdown'?Math.max(0,room.countdownEndsAt-Date.now()):0,
+    winnerId:room.winnerId, rematchVotes:[...room.rematchVotes],
+    latestLine:room.latestLine, fx:room.fx.slice(-24),
   };
 }
+const emitRoom=(room)=>io.to(room.code).emit('roomUpdate',snapshot(room));
+function say(room,kind){
+  const lines=LINES[kind]; if(!lines) return;
+  const index=Math.floor(Math.random()*lines.length);
+  const line={seq:++lineSeq,kind,index,clip:`${kind}${index}`,te:lines[index][0],en:lines[index][1],at:Date.now(),important:IMPORTANT_LINES.has(kind)};
+  room.latestLine=line;
+  io.to(room.code).emit('babaLine',line);
+}
+function addFx(room,fx){ room.fx.push({seq:++fxSeq,at:Date.now(),...fx}); if(room.fx.length>60) room.fx.splice(0,room.fx.length-60); }
 
-function broadcastLobby(room) {
-  io.to(room.code).emit('roomUpdate', lobbySnapshot(room));
+function addPlayer(socket,room,{name,characterId,playerId}){
+  const id=playerId||crypto.randomUUID();
+  let player=room.players.get(id);
+  if(player){ player.socketId=socket.id; player.connected=true; if(name)player.name=cleanName(name)||player.name; if(characterId)player.characterId=cleanCharacter(characterId); }
+  else { player={id,socketId:socket.id,name:cleanName(name),characterId:cleanCharacter(characterId),ready:false,connected:true}; room.players.set(id,player); }
+  socket.join(room.code); socket.data.roomCode=room.code; socket.data.playerId=id;
+  room.updatedAt=Date.now();
+  return player;
+}
+function createRoom(socket,payload,ack){
+  const name=cleanName(payload?.name);
+  if(!name) return ack?.({ok:false,error:'Enter your name first, warrior!'});
+  let code=makeCode(); while(rooms.has(code)) code=makeCode();
+  const room={code,mode:payload?.mode==='baba'?'baba':'friends',state:'lobby',round:1,hostId:null,
+    players:new Map(),fighters:[],ringRadius:ARENA_RADIUS,elapsed:0,countdownEndsAt:0,startedAt:0,
+    winnerId:null,rematchVotes:new Set(),latestLine:null,fx:[],timer:null,updatedAt:Date.now(),
+    ringAnnounced:false,lastTauntAt:0,lastBabaHitLineAt:0,lastBabaHurtLineAt:0};
+  rooms.set(code,room);
+  const player=addPlayer(socket,room,{name,characterId:payload?.characterId});
+  room.hostId=player.id;
+  say(room,'welcome'); emitRoom(room);
+  ack?.({ok:true,code,playerId:player.id,mode:room.mode,room:snapshot(room)});
+}
+function joinRoom(socket,payload,ack,{rejoin=false}={}){
+  const code=String(payload?.code||'').trim().toUpperCase();
+  const room=rooms.get(code);
+  if(!room) return ack?.({ok:false,error:rejoin?'This room no longer exists.':'That room code was not found. Check the code and try again.'});
+  const existing=payload?.playerId?room.players.get(payload.playerId):null;
+  if(existing){
+    const player=addPlayer(socket,room,{name:payload.name,characterId:payload.characterId,playerId:existing.id});
+    emitRoom(room);
+    return ack?.({ok:true,code,playerId:player.id,mode:room.mode,room:snapshot(room)});
+  }
+  if(rejoin) return ack?.({ok:false,error:'You are not in this room anymore.'});
+  const name=cleanName(payload?.name);
+  if(!name) return ack?.({ok:false,error:'Enter your name first, warrior!'});
+  if(room.state!=='lobby') return ack?.({ok:false,error:'That battle is already running. Ask the host for a rematch invite, or create your own room.'});
+  const max=room.mode==='baba'?3:4;
+  if(room.players.size>=max) return ack?.({ok:false,error:room.mode==='baba'?'This room is full — Baba himself takes the fourth slot!':'This room already has 4 players.'});
+  const player=addPlayer(socket,room,{name,characterId:payload?.characterId});
+  say(room,'join'); emitRoom(room);
+  ack?.({ok:true,code,playerId:player.id,mode:room.mode,room:snapshot(room)});
+}
+function currentRoom(socket){
+  const room=rooms.get(socket.data.roomCode||'');
+  if(!room) return {};
+  const player=room.players.get(socket.data.playerId||'');
+  return {room,player};
+}
+function leaveRoom(socket,{explicit=true}={}){
+  const {room,player}=currentRoom(socket);
+  if(!room||!player) return;
+  socket.leave(room.code); socket.data.roomCode=null; socket.data.playerId=null;
+  if(!explicit){ player.connected=false; const f=room.fighters.find(x=>x.id===player.id); if(f) f.input={dx:0,dy:0,attack:false,special:false}; emitRoom(room); return; }
+  room.players.delete(player.id); room.rematchVotes.delete(player.id);
+  if(room.players.size===0){ if(room.timer)clearInterval(room.timer); rooms.delete(room.code); return; }
+  if(room.hostId===player.id) room.hostId=[...room.players.keys()][0];
+  const f=room.fighters.find(x=>x.id===player.id);
+  if(f&&room.state!=='finished'){ f.isBot=true; }
+  room.updatedAt=Date.now(); emitRoom(room);
 }
 
-function narrate(room, type, data = {}) {
-  io.to(room.code).emit('narrator', { type, ...data });
-}
-
-function createRoom(socket, name, characterId, mode = 'friends') {
-  let code = makeCode();
-  while (rooms.has(code)) code = makeCode();
-  const room = {
-    code,
-    mode: mode === 'baba' ? 'baba' : 'friends',
-    hostId: socket.id,
-    players: new Map(),
-    state: 'lobby', // lobby | countdown | playing | finished
-    fighters: [],
-    events: [],
-    timer: null,
-    startedAt: 0,
-    countdownEndsAt: 0,
-    firstHitDone: false,
-    winnerId: null,
-    rematchVotes: new Set(),
-    arenaRadius: ARENA.radius,
-    lastBabaTauntAt: 0,
-    lastBabaHitLineAt: 0,
-  };
-  rooms.set(code, room);
-  joinRoom(socket, room, name, characterId);
-  return room;
-}
-
-function joinRoom(socket, room, name, characterId) {
-  socket.join(room.code);
-  socket.data.roomCode = room.code;
-  room.players.set(socket.id, {
-    id: socket.id, name: cleanName(name), characterId: cleanCharacter(characterId), ready: false,
+function startBattle(room,{rematch=false}={}){
+  const humans=[...room.players.values()];
+  const roster=humans.map(p=>({id:p.id,name:p.name,characterId:p.characterId,isBot:false,isBaba:false}));
+  if(room.mode==='baba') roster.push({id:`baba-${room.code}`,name:'Baba',characterId:'baba',isBot:true,isBaba:true});
+  let botIndex=0;
+  while(roster.length<4){ const b=BOTS[botIndex++]; roster.push({id:`bot-${room.code}-${botIndex}`,name:b.name,characterId:b.characterId,isBot:true,isBaba:false}); }
+  room.fighters=roster.map((entry,i)=>{
+    const c=characterById(entry.characterId);
+    const a=-Math.PI/2+i*(Math.PI/2), r=ARENA_RADIUS*0.62;
+    const x=Math.cos(a)*r,y=Math.sin(a)*r;
+    return {...entry,x,y,vx:0,vy:0,angle:Math.atan2(-y,-x),hp:c.hp,maxHp:c.hp,speed:c.speed,damage:c.damage,reach:c.reach,
+      energy:40,alive:true,kills:0,input:{dx:0,dy:0,attack:false,special:false},
+      attackReadyAt:0,specialReadyAt:0,swingAt:0,hitAt:0,specialAt:0,lowHpAnnounced:false,
+      phase:Math.random()*Math.PI*2,strafe:Math.random()<0.5?-1:1};
   });
-  broadcastLobby(room);
+  room.state='countdown'; room.countdownEndsAt=Date.now()+3000; room.elapsed=0;
+  room.ringRadius=ARENA_RADIUS; room.ringAnnounced=false; room.winnerId=null;
+  room.rematchVotes.clear(); room.fx=[]; room.lastTauntAt=Date.now();
+  room.lastBabaHitLineAt=0; room.lastBabaHurtLineAt=0; room.updatedAt=Date.now();
+  say(room,rematch?'rematch':room.mode==='baba'?'babaStart':'start');
+  io.to(room.code).emit('gameStarted',{round:room.round,mode:room.mode,rematch});
+  emitRoom(room);
+  if(room.timer)clearInterval(room.timer);
+  let last=Date.now();
+  room.timer=setInterval(()=>{ const now=Date.now(); const dt=Math.min(0.1,(now-last)/1000); last=now; tick(room,dt,now); },33);
 }
-
-function leaveRoom(socket) {
-  const code = socket.data.roomCode;
-  if (!code) return;
-  const room = rooms.get(code);
-  socket.leave(code);
-  socket.data.roomCode = null;
-  if (!room) return;
-
-  room.players.delete(socket.id);
-  room.rematchVotes.delete(socket.id);
-
-  if (room.players.size === 0) {
-    if (room.timer) clearInterval(room.timer);
-    rooms.delete(code);
-    return;
-  }
-  // Host transfer: earliest remaining player becomes host.
-  if (room.hostId === socket.id) {
-    room.hostId = [...room.players.keys()][0];
-    narrate(room, 'hostTransfer');
-  }
-  // Mid-match leaver: their fighter keeps fighting as a bot so the match stays fair.
-  const fighter = room.fighters.find((f) => f.id === socket.id);
-  if (fighter && room.state === 'playing') {
-    fighter.isBot = true;
-    fighter.name = `${fighter.name} (Bot)`;
-  }
-  broadcastLobby(room);
+function finishBattle(room,winner){
+  room.state='finished'; room.winnerId=winner?.id||null; room.updatedAt=Date.now();
+  for(const f of room.fighters) f.input={dx:0,dy:0,attack:false,special:false};
+  say(room,winner?.isBaba?'babaWin':'win');
+  addFx(room,{type:'win',fighterId:winner?.id});
+  emitRoom(room);
 }
-
-/* ----------------------------------------------------------------- combat */
-function spawnPositions() {
-  const r = 165;
-  return [0, 1, 2, 3].map((i) => {
-    const a = (Math.PI / 2) * i - Math.PI / 2;
-    return { x: ARENA.cx + Math.cos(a) * r, y: ARENA.cy + Math.sin(a) * r };
-  });
-}
-
-function startGame(room, { rematch = false } = {}) {
-  const humans = [...room.players.values()];
-  const usedChars = new Set(humans.map((p) => p.characterId));
-  const freeChars = CHARACTERS.filter((c) => !usedChars.has(c.id));
-  const positions = spawnPositions();
-
-  const roster = humans.map((p) => ({
-    id: p.id, name: p.name, characterId: p.characterId, isBot: false, isBaba: false,
-  }));
-  // Play with Baba: Baba himself takes one of the 4 slots and fights everyone.
-  // Friends may join this room too (max 3 humans) to fight him together.
-  if (room.mode === 'baba') {
-    roster.push({
-      id: `baba-${room.code}`, name: '★ Baba ★',
-      characterId: BABA_CHARACTER.id, isBot: true, isBaba: true,
-    });
-  }
-  let botIndex = 0;
-  while (roster.length < 4) {
-    const character = freeChars[botIndex] || CHARACTERS[Math.floor(Math.random() * CHARACTERS.length)];
-    roster.push({
-      id: `bot-${room.code}-${botIndex}`,
-      name: BOT_NAMES[botIndex % BOT_NAMES.length],
-      characterId: character.id,
-      isBot: true, isBaba: false,
-    });
-    botIndex += 1;
-  }
-
-  room.fighters = roster.map((entry, i) => {
-    const c = characterById(entry.characterId);
-    return {
-      ...entry,
-      x: positions[i].x, y: positions[i].y, vx: 0, vy: 0,
-      dirX: ARENA.cx - positions[i].x, dirY: ARENA.cy - positions[i].y,
-      hp: c.hp, maxHp: c.hp, speed: c.speed, damage: c.damage,
-      alive: true,
-      input: { dx: 0, dy: 0 },
-      attackReadyAt: 0, specialReadyAt: 0,
-      queuedAttack: false, queuedSpecial: false,
-      lowHealthAnnounced: false,
-      botThinkAt: 0, botTargetId: null, botStrafe: 1,
-    };
-  });
-  for (const f of room.fighters) {
-    const m = Math.hypot(f.dirX, f.dirY) || 1;
-    f.dirX /= m; f.dirY /= m;
-  }
-
-  room.state = 'countdown';
-  room.countdownEndsAt = Date.now() + 3000;
-  room.startedAt = Date.now();
-  room.firstHitDone = false;
-  room.lastBabaTauntAt = Date.now();
-  room.lastBabaHitLineAt = 0;
-  room.winnerId = null;
-  room.arenaRadius = ARENA.radius;
-  room.rematchVotes.clear();
-  room.events = [];
-
-  io.to(room.code).emit('gameStarted', { rematch, mode: room.mode });
-  narrate(room, rematch ? 'rematch' : room.mode === 'baba' ? 'babaStart' : 'start');
-  broadcastLobby(room);
-  broadcastState(room);
-
-  if (room.timer) clearInterval(room.timer);
-  let last = Date.now();
-  room.timer = setInterval(() => {
-    const now = Date.now();
-    const dt = Math.min(0.1, (now - last) / 1000);
-    last = now;
-    tick(room, dt, now);
-  }, 33); // ~30 ticks/sec
-}
-
-function dealDamage(room, attacker, target, amount, knockback, now) {
-  if (!target.alive || room.state !== 'playing') return;
-  target.hp = Math.max(0, target.hp - amount);
-  const dx = target.x - attacker.x;
-  const dy = target.y - attacker.y;
-  const m = Math.hypot(dx, dy) || 1;
-  target.vx += (dx / m) * knockback;
-  target.vy += (dy / m) * knockback;
-  room.events.push({
-    type: 'hit', x: target.x, y: target.y, amount: Math.round(amount),
-    targetId: target.id, attackerId: attacker.id,
-  });
-
-  if (attacker.isBaba && target.alive && now - room.lastBabaHitLineAt > 7000) {
-    room.lastBabaHitLineAt = now;
-    narrate(room, 'babaHit', { name: target.name });
-  } else if (!room.firstHitDone && amount > 0) {
-    room.firstHitDone = true;
-    narrate(room, 'firstHit', { name: target.name });
-  }
-  if (target.hp > 0 && target.hp / target.maxHp <= 0.3 && !target.lowHealthAnnounced) {
-    target.lowHealthAnnounced = true;
-    narrate(room, target.isBaba ? 'babaLow' : 'lowHealth', { name: target.name });
-  }
-  if (target.hp <= 0 && target.alive) {
-    target.alive = false;
-    target.input = { dx: 0, dy: 0 };
-    room.events.push({ type: 'elimination', x: target.x, y: target.y, targetId: target.id });
-    narrate(room, target.isBaba ? 'babaDown' : 'elimination', { name: target.name });
-    checkWinner(room, now);
+function damage(room,attacker,target,amount,kx,ky,now,{special=false}={}){
+  if(!target.alive||room.state!=='playing')return;
+  const before=target.hp;
+  target.hp-=amount; target.vx+=kx; target.vy+=ky; target.hitAt=now;
+  if(attacker&&attacker!==target) attacker.energy=clamp(attacker.energy+0.9*amount,0,100);
+  addFx(room,{type:'hit',fighterId:target.id,attackerId:attacker?.id,x:target.x,y:target.y,color:characterById(target.characterId).color,amount:Math.round(amount*10)/10});
+  const crossedLow=before>target.maxHp*0.25&&target.hp<=target.maxHp*0.25&&target.hp>0;
+  if(target.hp<=0){
+    target.hp=0; target.alive=false;
+    if(attacker&&attacker!==target)attacker.kills+=1;
+    addFx(room,{type:'ko',fighterId:target.id,x:target.x,y:target.y});
+    say(room,target.isBaba?'babaKo':'ko');
+  }else if(crossedLow&&!target.lowHpAnnounced){
+    target.lowHpAnnounced=true;
+    if(Math.random()<0.7)say(room,'lowHp');
+  }else if(attacker?.isBaba&&!target.isBot&&now-room.lastBabaHitLineAt>7000&&Math.random()<0.5){
+    room.lastBabaHitLineAt=now; say(room,'babaHit');
+  }else if(target.isBaba&&attacker&&!attacker.isBot&&now-room.lastBabaHurtLineAt>7000&&Math.random()<0.5){
+    room.lastBabaHurtLineAt=now; say(room,'babaHurt');
+  }else if(!special&&amount>=16&&Math.random()<0.45){
+    say(room,'hit');
   }
 }
-
-function checkWinner(room, _now) {
-  const alive = room.fighters.filter((f) => f.alive);
-  if (alive.length === 1 && room.state === 'playing') {
-    room.state = 'finished';
-    room.winnerId = alive[0].id;
-    room.events.push({ type: 'winner', x: alive[0].x, y: alive[0].y, targetId: alive[0].id });
-    narrate(room, alive[0].isBaba ? 'babaWin' : 'winner', { name: alive[0].name });
-    broadcastLobby(room);
-    broadcastState(room);
-    if (room.timer) { clearInterval(room.timer); room.timer = null; }
-  } else if (alive.length === 0 && room.state === 'playing') {
-    // Simultaneous KO: highest max-HP fighter takes the crown so we always have a winner.
-    const winner = [...room.fighters].sort((a, b) => b.maxHp - a.maxHp)[0];
-    winner.alive = true; winner.hp = 1;
-    room.state = 'finished';
-    room.winnerId = winner.id;
-    narrate(room, winner.isBaba ? 'babaWin' : 'winner', { name: winner.name });
-    broadcastLobby(room);
-    broadcastState(room);
-    if (room.timer) { clearInterval(room.timer); room.timer = null; }
+function tryAttack(room,f,now){
+  if(!f.alive||now<f.attackReadyAt)return;
+  const foes=room.fighters.filter(o=>o.alive&&o!==f);
+  const nearest=foes.sort((a,b)=>dist(f,a)-dist(f,b))[0];
+  if(nearest&&dist(f,nearest)<=f.reach+26)f.angle=Math.atan2(nearest.y-f.y,nearest.x-f.x);
+  const cd=f.isBaba?580:f.isBot?720:500;
+  f.attackReadyAt=now+cd; f.swingAt=now;
+  addFx(room,{type:'swing',fighterId:f.id,x:f.x,y:f.y,angle:f.angle,reach:f.reach,color:characterById(f.characterId).color});
+  const mult=f.isBaba?0.92:f.isBot?0.72:1;
+  for(const target of foes){
+    const d=dist(f,target); if(d>f.reach+20)continue;
+    let diff=Math.atan2(target.y-f.y,target.x-f.x)-f.angle;
+    while(diff>Math.PI)diff-=Math.PI*2; while(diff<-Math.PI)diff+=Math.PI*2;
+    if(Math.abs(diff)>1.15)continue;
+    const m=d||1;
+    damage(room,f,target,f.damage*mult,(target.x-f.x)/m*260,(target.y-f.y)/m*260,now);
   }
 }
-
-function tryAttack(room, fighter, now) {
-  if (!fighter.alive || now < fighter.attackReadyAt || room.state !== 'playing') return;
-  fighter.attackReadyAt = now + 450;
-  room.events.push({
-    type: 'slash', x: fighter.x + fighter.dirX * 46, y: fighter.y + fighter.dirY * 46,
-    dirX: fighter.dirX, dirY: fighter.dirY, attackerId: fighter.id,
-    characterId: fighter.characterId,
-  });
-  for (const target of room.fighters) {
-    if (target.id === fighter.id || !target.alive) continue;
-    const d = dist(fighter, target);
-    if (d > 84) continue;
-    const dot = ((target.x - fighter.x) * fighter.dirX + (target.y - fighter.y) * fighter.dirY) / (d || 1);
-    if (dot > 0.15 || d < 40) dealDamage(room, fighter, target, fighter.damage, 260, now);
+function trySpecial(room,f,now){
+  if(!f.alive||f.energy<100||now<f.specialReadyAt)return;
+  f.energy=0; f.specialReadyAt=now+1000; f.specialAt=now;
+  f.vx+=Math.cos(f.angle)*420; f.vy+=Math.sin(f.angle)*420;
+  addFx(room,{type:'special',fighterId:f.id,x:f.x,y:f.y,color:characterById(f.characterId).color});
+  say(room,f.isBaba?'babaSpecial':'special');
+  for(const target of room.fighters.filter(o=>o.alive&&o!==f)){
+    const d=dist(f,target); if(d>150)continue;
+    const m=d||1, kb=520*(1-d/150)+80;
+    damage(room,f,target,22,(target.x-f.x)/m*kb,(target.y-f.y)/m*kb,now,{special:true});
   }
 }
-
-function trySpecial(room, fighter, now) {
-  if (!fighter.alive || now < fighter.specialReadyAt || room.state !== 'playing') return;
-  fighter.specialReadyAt = now + 5000;
-  // Veerudu dashes; everyone else bursts in place. Same server rules either way.
-  if (fighter.characterId === 'veerudu') {
-    fighter.vx += fighter.dirX * 620;
-    fighter.vy += fighter.dirY * 620;
+function botInput(room,f,now){
+  const foes=room.fighters.filter(o=>o.alive&&o!==f);
+  if(!foes.length)return{dx:0,dy:0,attack:false,special:false};
+  let pool=foes;
+  if(f.isBaba){ const humans=foes.filter(o=>!o.isBot); if(humans.length)pool=humans; }
+  const target=pool.sort((a,b)=>dist(f,a)-dist(f,b))[0];
+  const d=dist(f,target), dx=(target.x-f.x)/(d||1), dy=(target.y-f.y)/(d||1);
+  const centreDist=Math.hypot(f.x,f.y);
+  let mx=0,my=0;
+  if(centreDist>room.ringRadius-55){ mx=-f.x/(centreDist||1); my=-f.y/(centreDist||1); }
+  else if(d>f.reach*0.75){ mx=dx; my=dy; }
+  else {
+    const s=Math.sin(now/700+f.phase)*f.strafe;
+    mx=-dy*s-dx*0.25; my=dx*s-dy*0.25;
   }
-  const radius = fighter.isBaba ? 142 : fighter.characterId === 'kittu' ? 135 : 118;
-  const knock = fighter.isBaba ? 640 : fighter.characterId === 'kittu' ? 620 : 430;
-  room.events.push({
-    type: 'special', x: fighter.x, y: fighter.y, radius,
-    attackerId: fighter.id, characterId: fighter.characterId,
-  });
-  for (const target of room.fighters) {
-    if (target.id === fighter.id || !target.alive) continue;
-    if (dist(fighter, target) <= radius) {
-      dealDamage(room, fighter, target, fighter.damage * 1.7, knock, now);
-    }
+  const m=Math.hypot(mx,my)||1;
+  return{dx:mx/m,dy:my/m,attack:d<=f.reach+18,special:f.energy>=100&&d<150};
+}
+function tick(room,dt,now){
+  if(room.state==='countdown'){
+    if(now>=room.countdownEndsAt){ room.state='playing'; room.startedAt=now; room.lastTauntAt=now; addFx(room,{type:'start'}); }
+    emitRoom(room); return;
   }
+  if(room.state!=='playing')return;
+  room.elapsed+=dt;
+  room.ringRadius=room.elapsed<=40?ARENA_RADIUS:Math.max(120,ARENA_RADIUS-3.2*(room.elapsed-40));
+  if(room.elapsed>40&&!room.ringAnnounced){ room.ringAnnounced=true; say(room,'ring'); addFx(room,{type:'ring'}); }
+  const baba=room.fighters.find(f=>f.isBaba&&f.alive);
+  if(baba&&now-room.lastTauntAt>=16000){ room.lastTauntAt=now; say(room,'babaTaunt'); }
+  for(const f of room.fighters){
+    if(!f.alive)continue;
+    if(f.isBot)f.input=botInput(room,f,now);
+    const input=f.input||{dx:0,dy:0};
+    const im=Math.hypot(input.dx||0,input.dy||0);
+    let mx=0,my=0;
+    if(im>0.14){ mx=(input.dx/im)*Math.min(1,im); my=(input.dy/im)*Math.min(1,im); f.angle=Math.atan2(my,mx); }
+    f.x+=(mx*f.speed+f.vx)*dt; f.y+=(my*f.speed+f.vy)*dt;
+    const decay=Math.exp(-6*dt); f.vx*=decay; f.vy*=decay;
+    const cd=Math.hypot(f.x,f.y), max=ARENA_RADIUS-22;
+    if(cd>max){ f.x*=max/cd; f.y*=max/cd; }
+    f.energy=clamp(f.energy+4.5*dt,0,100);
+    if(input.attack)tryAttack(room,f,now);
+    if(input.special)trySpecial(room,f,now);
+    if(Math.hypot(f.x,f.y)>room.ringRadius)damage(room,null,f,7*dt,0,0,now,{special:true});
+  }
+  for(let i=0;i<room.fighters.length;i++)for(let j=i+1;j<room.fighters.length;j++){
+    const a=room.fighters[i],b=room.fighters[j]; if(!a.alive||!b.alive)continue;
+    const d=dist(a,b); if(d>=44||d===0)continue;
+    const push=(44-d)/2,ux=(b.x-a.x)/d,uy=(b.y-a.y)/d;
+    a.x-=ux*push;a.y-=uy*push;b.x+=ux*push;b.y+=uy*push;
+  }
+  const alive=room.fighters.filter(f=>f.alive);
+  if(alive.length<=1)finishBattle(room,alive[0]||[...room.fighters].sort((a,b)=>b.hp-a.hp)[0]);
+  else if(room.elapsed>=180)finishBattle(room,[...alive].sort((a,b)=>b.hp-a.hp)[0]);
+  else emitRoom(room);
 }
 
-function botBrain(room, bot, now) {
-  if (!bot.alive) return;
-  if (now >= bot.botThinkAt) {
-    bot.botThinkAt = now + (bot.isBaba ? 140 + Math.random() * 120 : 220 + Math.random() * 180);
-    const foes = room.fighters.filter((f) => f.alive && f.id !== bot.id);
-    // Baba hunts the humans first — that is the whole point of his mode.
-    foes.sort((a, b) => {
-      if (bot.isBaba && a.isBot !== b.isBot) return a.isBot ? 1 : -1;
-      return dist(bot, a) - dist(bot, b);
-    });
-    bot.botTargetId = foes[0]?.id ?? null;
-    if (Math.random() < 0.25) bot.botStrafe *= -1;
-  }
-  const target = room.fighters.find((f) => f.id === bot.botTargetId && f.alive);
-  if (!target) { bot.input = { dx: 0, dy: 0 }; return; }
-  const dx = target.x - bot.x;
-  const dy = target.y - bot.y;
-  const d = Math.hypot(dx, dy) || 1;
-  // Approach, then circle-strafe in striking range so fights look alive.
-  const approach = d > 62 ? 1 : 0.15;
-  bot.input = {
-    dx: (dx / d) * approach + (-dy / d) * 0.55 * bot.botStrafe,
-    dy: (dy / d) * approach + (dx / d) * 0.55 * bot.botStrafe,
-  };
-  if (d < 84 && Math.random() < (bot.isBaba ? 0.92 : 0.75)) bot.queuedAttack = true;
-  if (d < (bot.isBaba ? 128 : 105) && Math.random() < (bot.isBaba ? 0.4 : 0.22)) bot.queuedSpecial = true;
-  // Stay inside the shrinking ring.
-  const fromCentre = Math.hypot(bot.x - ARENA.cx, bot.y - ARENA.cy);
-  if (fromCentre > room.arenaRadius - 46) {
-    bot.input = { dx: (ARENA.cx - bot.x) / (fromCentre || 1), dy: (ARENA.cy - bot.y) / (fromCentre || 1) };
-  }
-}
-
-function tick(room, dt, now) {
-  if (room.state === 'countdown' && now >= room.countdownEndsAt) {
-    room.state = 'playing';
-    room.startedAt = now;
-    narrate(room, 'fight');
-  }
-
-  // Ring shrinks after 50s so every battle ends.
-  if (room.state === 'playing') {
-    const elapsed = (now - room.startedAt) / 1000;
-    room.arenaRadius = elapsed < 50
-      ? ARENA.radius
-      : Math.max(128, ARENA.radius - (elapsed - 50) * 3.4);
-  }
-
-  for (const f of room.fighters) {
-    if (!f.alive) continue;
-    if (room.state === 'playing' && f.isBot) botBrain(room, f, now);
-
-    if (room.state === 'playing') {
-      if (f.queuedAttack) { f.queuedAttack = false; tryAttack(room, f, now); }
-      if (f.queuedSpecial) { f.queuedSpecial = false; trySpecial(room, f, now); }
-    }
-
-    let { dx, dy } = f.input;
-    const mag = Math.hypot(dx, dy);
-    if (mag > 1) { dx /= mag; dy /= mag; }
-    if (room.state === 'playing' && mag > 0.08) {
-      f.dirX = dx / (Math.hypot(dx, dy) || 1);
-      f.dirY = dy / (Math.hypot(dx, dy) || 1);
-      f.x += dx * f.speed * dt;
-      f.y += dy * f.speed * dt;
-    }
-    // Knockback physics with friction.
-    f.x += f.vx * dt;
-    f.y += f.vy * dt;
-    f.vx *= Math.pow(0.0015, dt);
-    f.vy *= Math.pow(0.0015, dt);
-    if (Math.abs(f.vx) < 2) f.vx = 0;
-    if (Math.abs(f.vy) < 2) f.vy = 0;
-
-    // Separation so fighters don't stack.
-    for (const other of room.fighters) {
-      if (other.id === f.id || !other.alive) continue;
-      const d = dist(f, other);
-      if (d > 0 && d < 44) {
-        f.x += ((f.x - other.x) / d) * (44 - d) * 0.5;
-        f.y += ((f.y - other.y) / d) * (44 - d) * 0.5;
-      }
-    }
-
-    // Hard arena wall (slightly beyond the safe ring).
-    const fromCentre = Math.hypot(f.x - ARENA.cx, f.y - ARENA.cy);
-    const wall = ARENA.radius + 18;
-    if (fromCentre > wall) {
-      f.x = ARENA.cx + ((f.x - ARENA.cx) / fromCentre) * wall;
-      f.y = ARENA.cy + ((f.y - ARENA.cy) / fromCentre) * wall;
-    }
-
-    // Ring hazard.
-    if (room.state === 'playing' && fromCentre > room.arenaRadius) {
-      f.hp = Math.max(0, f.hp - 7 * dt);
-      if (f.hp <= 0 && f.alive) {
-        f.alive = false;
-        room.events.push({ type: 'elimination', x: f.x, y: f.y, targetId: f.id });
-        narrate(room, f.isBaba ? 'babaDown' : 'elimination', { name: f.name });
-        checkWinner(room, now);
-      }
-    }
-  }
-
-  // Baba teases you while he fights (first person, direct — never narrator talk).
-  if (room.mode === 'baba' && room.state === 'playing' && now - room.lastBabaTauntAt > 13000) {
-    const baba = room.fighters.find((f) => f.isBaba);
-    if (baba?.alive) {
-      room.lastBabaTauntAt = now;
-      narrate(room, 'babaTaunt');
-    }
-  }
-
-  broadcastState(room);
-}
-
-function broadcastState(room) {
-  const now = Date.now();
-  io.to(room.code).emit('gameState', {
-    code: room.code,
-    mode: room.mode,
-    state: room.state,
-    countdown: room.state === 'countdown'
-      ? Math.max(0, Math.ceil((room.countdownEndsAt - now) / 1000)) : 0,
-    arenaRadius: Math.round(room.arenaRadius),
-    winnerId: room.winnerId,
-    fighters: room.fighters.map((f) => ({
-      id: f.id, name: f.name, characterId: f.characterId, isBot: f.isBot, isBaba: Boolean(f.isBaba),
-      x: Math.round(f.x), y: Math.round(f.y),
-      dirX: Number(f.dirX.toFixed(2)), dirY: Number(f.dirY.toFixed(2)),
-      hp: Math.ceil(f.hp), maxHp: f.maxHp, alive: f.alive,
-      moving: Math.hypot(f.input.dx, f.input.dy) > 0.08,
-      attackCd: clamp((f.attackReadyAt - now) / 450, 0, 1),
-      specialCd: clamp((f.specialReadyAt - now) / 5000, 0, 1),
-    })),
-    events: room.events.splice(0, room.events.length),
+io.on('connection',(socket)=>{
+  socket.on('createRoom',(payload,ack)=>createRoom(socket,payload||{},ack));
+  socket.on('joinRoom',(payload,ack)=>joinRoom(socket,payload||{},ack));
+  socket.on('rejoinRoom',(payload,ack)=>joinRoom(socket,payload||{},ack,{rejoin:true}));
+  socket.on('selectCharacter',(payload={})=>{ const{room,player}=currentRoom(socket); if(!room||!player||room.state!=='lobby')return; player.characterId=cleanCharacter(payload.characterId); emitRoom(room); });
+  socket.on('setReady',(payload={})=>{ const{room,player}=currentRoom(socket); if(!room||!player)return; player.ready=Boolean(payload.ready); emitRoom(room); });
+  socket.on('startGame',(_payload,ack)=>{
+    const{room,player}=currentRoom(socket);
+    if(!room||!player)return ack?.({ok:false,error:'You are not in this room anymore.'});
+    if(room.hostId!==player.id)return ack?.({ok:false,error:'Only the room host can start the battle.'});
+    if(room.state!=='lobby')return ack?.({ok:false,error:'That battle is already running. Ask the host for a rematch invite, or create your own room.'});
+    startBattle(room); ack?.({ok:true});
   });
-}
-
-/* ---------------------------------------------------------------- sockets */
-io.on('connection', (socket) => {
-  const myRoom = () => rooms.get(socket.data.roomCode);
-  const myFighter = () => myRoom()?.fighters.find((f) => f.id === socket.id);
-
-  socket.on('createRoom', (payload = {}, ack) => {
-    if (typeof ack !== 'function') return;
-    leaveRoom(socket);
-    const room = createRoom(socket, payload.name, payload.characterId, payload.mode);
-    ack({ ok: true, code: room.code, playerId: socket.id, mode: room.mode });
-    narrate(room, room.mode === 'baba' ? 'babaLobby' : 'lobby');
+  socket.on('input',(payload={})=>{
+    const{room,player}=currentRoom(socket); if(!room||!player)return;
+    const f=room.fighters.find(x=>x.id===player.id); if(!f||f.isBot)return;
+    f.input={dx:clamp(Number(payload.dx)||0,-1,1),dy:clamp(Number(payload.dy)||0,-1,1),attack:Boolean(payload.attack),special:Boolean(payload.special)};
   });
-
-  socket.on('joinRoom', (payload = {}, ack) => {
-    if (typeof ack !== 'function') return;
-    const code = String(payload.code ?? '').toUpperCase().trim();
-    if (!/^[A-Z0-9]{4,8}$/.test(code)) return ack({ ok: false, error: 'That room code looks wrong.' });
-    const room = rooms.get(code);
-    if (!room) return ack({ ok: false, error: 'Room not found. Check the code or invite link.' });
-    if (room.state !== 'lobby') return ack({ ok: false, error: 'That battle already started. Ask for a rematch invite!' });
-    const humanCap = room.mode === 'baba' ? 3 : 4; // Baba takes the 4th slot
-    if (room.players.size >= humanCap) {
-      return ack({ ok: false, error: room.mode === 'baba'
-        ? 'That Baba room is full (3 humans + Baba).'
-        : 'That room is full (4 fighters).' });
-    }
-    leaveRoom(socket);
-    joinRoom(socket, room, payload.name, payload.characterId);
-    ack({ ok: true, code: room.code, playerId: socket.id, mode: room.mode });
-    narrate(room, 'join', { name: cleanName(payload.name) });
+  socket.on('rematchVote',(_payload,ack)=>{
+    const{room,player}=currentRoom(socket);
+    if(!room||!player||room.state!=='finished')return ack?.({ok:false});
+    room.rematchVotes.add(player.id); emitRoom(room); ack?.({ok:true,votes:room.rematchVotes.size});
+    if(room.rematchVotes.size>=room.players.size){ room.round+=1; startBattle(room,{rematch:true}); }
   });
-
-  socket.on('selectCharacter', (payload = {}) => {
-    const room = myRoom();
-    const player = room?.players.get(socket.id);
-    if (!room || !player || room.state !== 'lobby') return;
-    player.characterId = cleanCharacter(payload.characterId);
-    broadcastLobby(room);
-  });
-
-  socket.on('setReady', (payload = {}) => {
-    const room = myRoom();
-    const player = room?.players.get(socket.id);
-    if (!room || !player) return;
-    player.ready = Boolean(payload.ready);
-    broadcastLobby(room);
-  });
-
-  socket.on('startGame', () => {
-    const room = myRoom();
-    if (!room || room.hostId !== socket.id) return;
-    if (room.state !== 'lobby' && room.state !== 'finished') return;
-    startGame(room);
-  });
-
-  socket.on('rematchVote', (payload = {}) => {
-    const room = myRoom();
-    if (!room || room.state !== 'finished') return;
-    room.rematchVotes.add(socket.id);
-    broadcastLobby(room);
-    const hostForced = payload.force === true && room.hostId === socket.id;
-    if (hostForced || room.rematchVotes.size >= room.players.size) {
-      startGame(room, { rematch: true });
-    } else {
-      narrate(room, 'rematchVote');
-    }
-  });
-
-  socket.on('input', (payload = {}) => {
-    const fighter = myFighter();
-    if (!fighter || fighter.isBot) return;
-    const dx = Number(payload.dx);
-    const dy = Number(payload.dy);
-    if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
-    fighter.input = { dx: clamp(dx, -1, 1), dy: clamp(dy, -1, 1) };
-  });
-
-  socket.on('attack', () => { const f = myFighter(); if (f && !f.isBot) f.queuedAttack = true; });
-  socket.on('special', () => { const f = myFighter(); if (f && !f.isBot) f.queuedSpecial = true; });
-
-  socket.on('leaveRoom', () => leaveRoom(socket));
-  socket.on('disconnect', () => leaveRoom(socket));
-
-  // Test-only hooks: compiled in but completely inert unless NODE_ENV=test.
-  // They let the integration test arrange fighters deterministically instead
-  // of relying on bot randomness. Never enable NODE_ENV=test in production.
-  if (TEST_MODE) {
-    socket.on('test:teleport', (payload = {}) => {
-      const room = myRoom();
-      const f = room?.fighters.find((x) => x.id === payload.fighterId);
-      if (!f) return;
-      f.x = clamp(Number(payload.x) || ARENA.cx, 40, ARENA.width - 40);
-      f.y = clamp(Number(payload.y) || ARENA.cy, 40, ARENA.height - 40);
-      f.vx = 0; f.vy = 0;
-    });
-    socket.on('test:setHp', (payload = {}) => {
-      const room = myRoom();
-      const f = room?.fighters.find((x) => x.id === payload.fighterId);
-      if (f) f.hp = clamp(Number(payload.hp) || 1, 1, f.maxHp);
-    });
-    socket.on('test:skipCountdown', () => {
-      const room = myRoom();
-      if (room && room.state === 'countdown') room.countdownEndsAt = Date.now();
-    });
+  socket.on('leaveRoom',()=>leaveRoom(socket));
+  socket.on('disconnect',()=>leaveRoom(socket,{explicit:false}));
+  if(TEST_MODE){
+    socket.on('test:skipCountdown',()=>{ const{room}=currentRoom(socket); if(room&&room.state==='countdown')room.countdownEndsAt=Date.now(); });
+    socket.on('test:teleport',(p={})=>{ const{room}=currentRoom(socket); const f=room?.fighters.find(x=>x.id===p.fighterId); if(f){f.x=Number(p.x)||0;f.y=Number(p.y)||0;f.vx=0;f.vy=0;} });
+    socket.on('test:setHp',(p={})=>{ const{room}=currentRoom(socket); const f=room?.fighters.find(x=>x.id===p.fighterId); if(f)f.hp=Number(p.hp); });
+    socket.on('test:setEnergy',(p={})=>{ const{room}=currentRoom(socket); const f=room?.fighters.find(x=>x.id===p.fighterId); if(f)f.energy=Number(p.energy); });
   }
 });
-
-// Sweep any orphaned empty rooms (disconnects normally clean these up).
-setInterval(() => {
-  for (const [code, room] of rooms) {
-    if (room.players.size === 0) {
-      if (room.timer) clearInterval(room.timer);
-      rooms.delete(code);
-    }
-  }
-}, 60_000).unref();
-
-server.listen(PORT, () => {
-  console.log(`⚔️  BATTLE ARENA server listening on http://localhost:${PORT}`);
-});
+setInterval(()=>{ const cutoff=Date.now()-24*60*60*1000; for(const[code,room]of rooms)if(room.updatedAt<cutoff){if(room.timer)clearInterval(room.timer);rooms.delete(code);} },60*60*1000).unref?.();
+server.listen(PORT,()=>console.log(`BATTLE ARENA listening on ${PORT}`));
